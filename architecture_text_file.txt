@@ -1,0 +1,63 @@
+System Architecture: Zero-Framework Notes RAG
+
+1. Directory Structure
+scratch-rag/
+├── .antigravity/
+│   └── rules.txt          # Agent coding & verification rules
+├── notes/                # Input documents (.md, .txt, .pdf)
+├── db/                   # Generated local vector store (gitignored)
+│   ├── vectors.npy       # Shape: (N, D) float32 embedding matrix
+│   └── chunks.json       # List of N metadata dicts aligned with vectors.npy
+├── tests/
+│   └── test_rag.py       # Unit tests for chunking, math, and retrieval
+├── chunker.py            # File loaders + sliding-window text splitter
+├── index.py              # Embedding batch pipeline + disk persistence
+├── retriever.py          # Query embedding + NumPy cosine similarity search
+├── ask.py                # Interactive CLI entry point + grounded prompt builder
+├── PRD.txt               # Product requirements
+├── ARCHITECTURE.txt      # System design
+├── .env                  # GEMINI_API_KEY
+└── requirements.txt      # Pinned dependencies
+
+2. Data Pipelines
+
+A. Offline Indexing Pipeline (index.py)
+[notes/*.{pdf,md,txt}]
+       │
+       ▼  chunker.py (500 chars, 100 overlap)
+[List of Chunk Dicts] ──► db/chunks.json
+       │
+       ▼  models.embed_content("gemini-embedding-001")
+[N x D Float32 Matrix] ──► db/vectors.npy
+
+B. Online Query Pipeline (ask.py)
+[User Question]
+       │
+       ▼  models.embed_content("gemini-embedding-001")
+[Query Vector q (1 x D)]
+       │
+       ▼  retriever.py: cosine_sim(M, q) = (M @ q) / (||M|| * ||q||)
+[Top-K Chunks (score >= 0.45)]
+       │
+       ▼  Grounded System Prompt + Context Injection
+[models.generate_content("gemini-2.5-flash")]
+       │
+       ▼
+[Terminal Output: Answer + File/Page/Score Citations]
+
+3. Data Schemas
+
+db/chunks.json Schema:
+[
+  {
+    "chunk_id": 0,
+    "source": "notes/os_deadlocks.pdf",
+    "page": 4,
+    "text": "A deadlock occurs when four Coffman conditions hold simultaneously..."
+  }
+]
+
+4. Key Implementation Details
+- Zero-Division Safety: Add 1e-10 epsilon to vector norms during cosine similarity computation (np.linalg.norm(matrix, axis=1) * np.linalg.norm(query) + 1e-10).
+- Batching: Embed chunks in batches of 50 to stay well within API payload limits and handle rate limits cleanly.
+- Separation of Concerns: retriever.py must remain pure (no print statements or CLI input loops) so it can be imported directly by both ask.py and tests/test_rag.py.

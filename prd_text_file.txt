@@ -1,0 +1,36 @@
+PRD: From-Scratch Local Notes RAG CLI
+
+1. Objective
+Build a lightweight, zero-framework Retrieval-Augmented Generation (RAG) command-line tool in Python that ingests local study notes (.md, .txt, .pdf), indexes them into a custom NumPy-backed vector store, and answers user questions strictly from retrieved notes with source citations.
+
+2. Constraints & Tech Stack
+- Language: Python 3.11+
+- Allowed Dependencies: google-genai, numpy, pypdf, python-dotenv
+- Forbidden Libraries: No langchain, llama-index, chromadb, faiss, or web frameworks. All chunking, storage, and cosine similarity math must be written from scratch.
+- Models:
+  - Embeddings: gemini-embedding-001
+  - Generation: gemini-2.5-flash
+
+3. Core Functional Requirements
+1. Document Ingestion (chunker.py):
+   - Recursively scan the notes/ directory for .md, .txt, and .pdf files.
+   - Extract text page-by-page for PDFs (preserving page numbers) and full text for Markdown/text files (page: null).
+   - Split text into overlapping character windows (chunk_size = 500, overlap = 100).
+2. Vector Indexing (index.py):
+   - Generate embeddings for every chunk via google.genai.Client().models.embed_content.
+   - Persist embeddings as a 2D float32 NumPy matrix in db/vectors.npy.
+   - Persist chunk text and metadata (id, source, page, text) in db/chunks.json aligned by row index.
+3. Semantic Retrieval (retriever.py):
+   - Embed the user query using gemini-embedding-001.
+   - Compute exact cosine similarity manually in NumPy between the query vector and all stored vectors.
+   - Filter out chunks below a minimum similarity threshold (0.45) and return the top k = 4 matches with scores.
+4. Grounded CLI Q&A (ask.py):
+   - Provide an interactive terminal loop (> prompt) with commands /reindex, /sources, and /exit.
+   - Construct a strict prompt instructing Gemini to answer only from the retrieved chunks.
+   - If no chunks meet the similarity threshold, refuse to guess and state that the notes do not cover the topic.
+   - Print the answer followed by a formatted citation list (filename, page, similarity score).
+
+4. Acceptance Criteria
+- Running python index.py on a folder of sample notes builds db/vectors.npy and db/chunks.json with matching row counts.
+- Querying a fact present in notes/ returns an accurate answer citing the exact source file and page.
+- Querying an unrelated topic (e.g., cooking recipes) triggers the fallback refusal without hallucinating.

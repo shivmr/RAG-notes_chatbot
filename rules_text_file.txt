@@ -1,0 +1,20 @@
+Antigravity Project Rules
+
+Architecture & Dependency Guardrails
+1. Strict Dependency Lock: Never install or import langchain, llama_index, chromadb, faiss, sentence_transformers, or scikit-learn. Use only google-genai, numpy, pypdf, python-dotenv, and the Python standard library.
+2. Official SDK Only: Always use the modern from google import genai SDK (client = genai.Client()). Never use the deprecated google.generativeai package.
+3. Math Transparency: Keep cosine similarity explicitly written using NumPy matrix multiplication and norms in retriever.py so the implementation stays readable for learning.
+
+Coding Standards
+- Python 3.11+ with type hints on all function signatures (list[dict], np.ndarray, str | None).
+- Use pathlib.Path for all file and directory operations across Windows/Linux/macOS.
+- Never hardcode API keys; load GEMINI_API_KEY via python-dotenv and raise a clear error message if missing.
+- Keep db/ and .env listed in .gitignore.
+
+Agent Execution & Verification Workflow
+1. Always read PRD.txt and ARCHITECTURE.txt before creating or modifying modules.
+2. Build in strict order: chunker.py -> index.py -> retriever.py -> ask.py -> tests/test_rag.py.
+3. After writing tests/test_rag.py, run pytest or python -m unittest in the terminal to verify:
+   - Sliding-window overlap math produces expected chunk counts.
+   - Cosine similarity returns 1.0 for identical vectors and 0.0 for orthogonal vectors.
+   - End-to-end indexing and retrieval work on a temporary sample note.

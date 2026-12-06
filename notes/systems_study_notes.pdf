@@ -1,0 +1,75 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R 5 0 R 7 0 R] /Count 3 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 9 0 R >> >> >>
+endobj
+4 0 obj
+<< /Length 428 >>
+stream
+BT
+/F1 12 Tf
+1 0 0 1 72 720 Tm (Page 1: Virtual Memory and Paging) Tj
+1 0 0 1 72 698 Tm (Virtual memory separates logical addresses from physical RAM.) Tj
+1 0 0 1 72 676 Tm (A page table maps fixed-size virtual pages to physical frames.) Tj
+1 0 0 1 72 654 Tm (The Translation Lookaside Buffer \(TLB\) caches recent translations.) Tj
+1 0 0 1 72 632 Tm (A page fault occurs when a referenced page is not in physical memory.) Tj
+ET
+endstream
+endobj
+5 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 6 0 R /Resources << /Font << /F1 9 0 R >> >> >>
+endobj
+6 0 obj
+<< /Length 440 >>
+stream
+BT
+/F1 12 Tf
+1 0 0 1 72 720 Tm (Page 2: CPU Scheduling Algorithms) Tj
+1 0 0 1 72 698 Tm (First-Come First-Served \(FCFS\) suffers from the convoy effect.) Tj
+1 0 0 1 72 676 Tm (Shortest Job First \(SJF\) minimizes average waiting time.) Tj
+1 0 0 1 72 654 Tm (Round Robin \(RR\) assigns a fixed time quantum to each ready process.) Tj
+1 0 0 1 72 632 Tm (Smaller time quanta improve responsiveness but increase context switch overhead.) Tj
+ET
+endstream
+endobj
+7 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 8 0 R /Resources << /Font << /F1 9 0 R >> >> >>
+endobj
+8 0 obj
+<< /Length 457 >>
+stream
+BT
+/F1 12 Tf
+1 0 0 1 72 720 Tm (Page 3: Distributed Systems and CAP Theorem) Tj
+1 0 0 1 72 698 Tm (The CAP theorem states a distributed store cannot simultaneously guarantee) Tj
+1 0 0 1 72 676 Tm (Consistency, Availability, and Partition Tolerance during a network split.) Tj
+1 0 0 1 72 654 Tm (Raft achieves consensus via leader election and replicated logs.) Tj
+1 0 0 1 72 632 Tm (Write-ahead logging ensures durability before acknowledging writes.) Tj
+ET
+endstream
+endobj
+9 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+xref
+0 10
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000127 00000 n 
+0000000253 00000 n 
+0000000732 00000 n 
+0000000858 00000 n 
+0000001349 00000 n 
+0000001475 00000 n 
+0000001983 00000 n 
+trailer
+<< /Size 10 /Root 1 0 R >>
+startxref
+2053
+%%EOF

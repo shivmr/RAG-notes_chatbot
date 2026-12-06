@@ -1,0 +1,1 @@
+﻿A deadlock occurs when a set of processes is blocked because each holds a resource and waits for another held by someone else. The four Coffman conditions are mutual exclusion, hold and wait, no preemption, and circular wait.

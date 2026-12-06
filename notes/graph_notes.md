@@ -1,0 +1,1 @@
+﻿Breadth-First Search (BFS) uses a queue and explores level by level, making it ideal for shortest paths in unweighted graphs. Depth-First Search (DFS) uses a stack or recursion to go deep along a branch before backtracking, useful for cycle detection and topological sort.
