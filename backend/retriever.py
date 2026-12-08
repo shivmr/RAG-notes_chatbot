@@ -1,18 +1,33 @@
-"""Pure semantic retrieval using NumPy cosine similarity."""
+"""Hybrid semantic (NumPy cosine) + keyword (BM25) retrieval."""
 
+from collections import Counter
 import json
+import math
 from pathlib import Path
+import re
 from typing import Any
 
 import numpy as np
 
+from config import (
+    DB_DIR,
+    DEFAULT_MIN_SCORE as CONFIG_MIN_SCORE,
+    DEFAULT_TOP_K as CONFIG_TOP_K,
+    EMBEDDING_MODEL as CONFIG_EMBEDDING_MODEL,
+)
 from index import create_genai_client
 
-EMBEDDING_MODEL: str = "gemini-embedding-001"
-DEFAULT_DB_DIR: Path = Path("db")
-DEFAULT_TOP_K: int = 4
-DEFAULT_MIN_SCORE: float = 0.45
+EMBEDDING_MODEL: str = CONFIG_EMBEDDING_MODEL
+DEFAULT_DB_DIR: Path = DB_DIR
+DEFAULT_TOP_K: int = CONFIG_TOP_K
+DEFAULT_MIN_SCORE: float = CONFIG_MIN_SCORE
 NORM_EPSILON: float = 1e-10
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+def tokenize(text: str) -> list[str]:
+    """Lowercase alphanumeric tokenizer for BM25 keyword matching."""
+    return _TOKEN_RE.findall(text.lower())
 
 
 def load_index(
@@ -26,7 +41,7 @@ def load_index(
     if not vectors_path.exists() or not chunks_path.exists():
         raise FileNotFoundError(
             f"Vector index not found in '{base_dir.as_posix()}'. "
-            "Run index.py first to build vectors.npy and chunks.json."
+            "Upload a document or run index.py first."
         )
 
     vectors = np.load(vectors_path).astype(np.float32, copy=False)
@@ -84,6 +99,52 @@ def cosine_similarity(matrix: np.ndarray, query_vector: np.ndarray) -> np.ndarra
     return similarities.astype(np.float32, copy=False)
 
 
+def compute_bm25_scores(
+    query: str,
+    texts: list[str],
+    k1: float = 1.5,
+    b: float = 0.75,
+) -> np.ndarray:
+    """Compute Okapi BM25 scores for query across texts."""
+    num_docs = len(texts)
+    if num_docs == 0:
+        return np.empty(0, dtype=np.float32)
+
+    query_terms = tokenize(query)
+    if not query_terms:
+        return np.zeros(num_docs, dtype=np.float32)
+
+    tokenized_docs = [tokenize(t) for t in texts]
+    doc_lengths = [len(tokens) for tokens in tokenized_docs]
+    avg_dl = sum(doc_lengths) / num_docs if num_docs else 1.0
+    if avg_dl <= 0:
+        return np.zeros(num_docs, dtype=np.float32)
+
+    term_freqs = [Counter(tokens) for tokens in tokenized_docs]
+    unique_query_terms = set(query_terms)
+
+    doc_freqs: dict[str, int] = {
+        term: sum(1 for tf in term_freqs if tf[term] > 0)
+        for term in unique_query_terms
+    }
+
+    scores = np.zeros(num_docs, dtype=np.float32)
+    for term in unique_query_terms:
+        df = doc_freqs[term]
+        if df == 0:
+            continue
+        idf = math.log((num_docs - df + 0.5) / (df + 0.5) + 1.0)
+        for idx, tf_map in enumerate(term_freqs):
+            freq = tf_map[term]
+            if freq == 0:
+                continue
+            dl = doc_lengths[idx]
+            denom = freq + k1 * (1.0 - b + b * (dl / avg_dl))
+            scores[idx] += float(idf * ((freq * (k1 + 1.0)) / denom))
+
+    return scores
+
+
 def retrieve(
     query: str,
     top_k: int = DEFAULT_TOP_K,
@@ -92,8 +153,9 @@ def retrieve(
     model: str = EMBEDDING_MODEL,
     client: Any | None = None,
     env_path: Path | None = None,
+    document_ids: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Return top-k chunk dicts scoring >= min_score sorted by descending similarity."""
+    """Return top-k hybrid-ranked chunks scoring >= min_score, optionally scoped to document_ids."""
     if top_k <= 0:
         raise ValueError(f"top_k must be positive, got {top_k}")
     if not query or not query.strip():
@@ -103,19 +165,42 @@ def retrieve(
     if not chunks:
         return []
 
+    if document_ids is not None:
+        allowed = set(document_ids)
+        if not allowed:
+            return []
+        keep_indices = [
+            i for i, chunk in enumerate(chunks) if chunk.get("document_id") in allowed
+        ]
+        if not keep_indices:
+            return []
+        chunks = [chunks[i] for i in keep_indices]
+        vectors = vectors[keep_indices]
+
     active_client = (
         client if client is not None else create_genai_client(env_path=env_path)
     )
     query_vector = embed_query(query, client=active_client, model=model)
-    scores = cosine_similarity(vectors, query_vector)
+    vec_scores = cosine_similarity(vectors, query_vector)
+    bm25_raw = compute_bm25_scores(query, [str(c.get("text", "")) for c in chunks])
+    bm25_norm = bm25_raw / (bm25_raw + 2.0)
 
-    ranked_indices = np.argsort(scores)[::-1]
+    hybrid_scores = np.clip(0.85 * vec_scores + 0.25 * bm25_norm, -1.0, 1.0)
+    ranked_indices = np.argsort(hybrid_scores)[::-1]
+
     results: list[dict[str, Any]] = []
     for idx in ranked_indices:
-        score = float(scores[idx])
+        score = float(hybrid_scores[idx])
         if score < min_score:
             break
-        results.append({**chunks[int(idx)], "score": score})
+        results.append(
+            {
+                **chunks[int(idx)],
+                "score": score,
+                "vector_score": float(vec_scores[int(idx)]),
+                "bm25_score": float(bm25_norm[int(idx)]),
+            }
+        )
         if len(results) >= top_k:
             break
 

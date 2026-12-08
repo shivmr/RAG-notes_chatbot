@@ -1,4 +1,4 @@
-"""Grounded CLI Q&A entry point powered by retriever.py and gemini-3.5-flash-lite."""
+"""Grounded CLI and API Q&A powered by retriever.py and Gemini."""
 
 import argparse
 from collections import Counter
@@ -8,6 +8,7 @@ from typing import Any
 
 from google.genai import types
 
+from config import GENERATION_MODEL as CONFIG_GENERATION_MODEL
 from index import DEFAULT_NOTES_DIR, build_index, create_genai_client
 from retriever import (
     DEFAULT_DB_DIR,
@@ -17,16 +18,18 @@ from retriever import (
     retrieve,
 )
 
-GENERATION_MODEL: str = "gemini-3.5-flash-lite"
+GENERATION_MODEL: str = CONFIG_GENERATION_MODEL
 NO_MATCH_RESPONSE: str = (
-    "I cannot answer this because your notes do not cover this topic "
-    "(no chunks met the 0.45 similarity threshold)."
+    "I cannot answer this because your selected notes do not cover this topic "
+    "(no chunks met the similarity threshold)."
 )
 SYSTEM_PROMPT: str = (
     "You are a strict study-notes assistant. Answer the user's question ONLY "
-    "using the provided note excerpts. Do NOT use outside knowledge, assumptions, "
-    "or speculation. If the excerpts do not contain enough information to answer "
-    "the question, explicitly state that the notes do not cover it."
+    "using the numbered note excerpts provided ([1], [2], ...). Do NOT use outside "
+    "knowledge, assumptions, or speculation. Cite the supporting passage numbers "
+    "inline like [1] or [2] after claims they support. If the provided excerpts do "
+    "not contain enough information to answer, state explicitly that the notes do "
+    "not cover the topic."
 )
 
 
@@ -36,38 +39,40 @@ def _format_page(page: int | None) -> str:
 
 
 def format_context(chunks: list[dict[str, Any]]) -> str:
-    """Format retrieved chunks with source, page, and similarity metadata."""
+    """Format retrieved chunks with [N] citation IDs, source, page, and chunk index."""
     sections: list[str] = []
     for idx, chunk in enumerate(chunks, start=1):
         source = str(chunk.get("source", "unknown"))
         page_label = _format_page(chunk.get("page"))
+        chunk_idx = chunk.get("chunk_index", chunk.get("chunk_id", idx - 1))
         score = float(chunk.get("score", 0.0))
         text = str(chunk.get("text", "")).strip()
         sections.append(
-            f"[Excerpt {idx} | source: {source} | {page_label} | score: {score:.4f}]\n"
+            f"[{idx}] source: {source} | {page_label} | chunk {chunk_idx} | score: {score:.4f}\n"
             f"{text}"
         )
     return "\n\n".join(sections)
 
 
 def build_prompt(question: str, chunks: list[dict[str, Any]]) -> str:
-    """Build a grounded prompt combining retrieved note excerpts and the question."""
+    """Build a grounded prompt combining numbered note excerpts and the question."""
     context = format_context(chunks)
     return (
-        "Answer the question strictly using the note excerpts below.\n\n"
+        "Answer the question strictly using the numbered note excerpts below, "
+        "and cite excerpt numbers inline (for example [1], [2]).\n\n"
         f"Note Excerpts:\n{context}\n\n"
         f"Question: {question.strip()}"
     )
 
 
 def format_citations(chunks: list[dict[str, Any]]) -> str:
-    """Format a citation list showing filename/source, page, and similarity score."""
+    """Format a citation list showing citation ID, source, page, and score."""
     lines = ["Sources:"]
-    for chunk in chunks:
+    for idx, chunk in enumerate(chunks, start=1):
         source = str(chunk.get("source", "unknown"))
         page_label = _format_page(chunk.get("page"))
         score = float(chunk.get("score", 0.0))
-        lines.append(f"- {source} ({page_label}, score: {score:.4f})")
+        lines.append(f"[{idx}] {source} ({page_label}, score: {score:.4f})")
     return "\n".join(lines)
 
 
@@ -93,8 +98,9 @@ def answer_question(
     min_score: float = DEFAULT_MIN_SCORE,
     model: str = GENERATION_MODEL,
     env_path: Path | None = None,
+    document_ids: list[str] | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
-    """Retrieve matching chunks and generate a grounded answer via Gemini."""
+    """Retrieve matching chunks and generate a grounded, cited answer via Gemini."""
     cleaned_question = question.strip()
     if not cleaned_question:
         raise ValueError("Question must not be empty.")
@@ -109,6 +115,7 @@ def answer_question(
         db_dir=db_dir,
         client=active_client,
         env_path=env_path,
+        document_ids=document_ids,
     )
     if not matches:
         return NO_MATCH_RESPONSE, []

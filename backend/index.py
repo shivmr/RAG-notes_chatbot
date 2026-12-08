@@ -6,45 +6,26 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from dotenv import load_dotenv
 from google import genai
 
 from chunker import chunk_notes
+from config import (
+    BATCH_SIZE,
+    DB_DIR,
+    EMBEDDING_MODEL as CONFIG_EMBEDDING_MODEL,
+    NOTES_DIR,
+    load_project_env,
+)
 
-EMBEDDING_MODEL: str = "gemini-embedding-001"
-DEFAULT_BATCH_SIZE: int = 50
-DEFAULT_NOTES_DIR: Path = Path("notes")
-DEFAULT_DB_DIR: Path = Path("db")
-DEFAULT_ENV_PATH: Path = Path(__file__).resolve().with_name(".env")
-
-
-def _detect_env_encoding(path: Path) -> str:
-    """Detect BOM-based encoding so PowerShell UTF-8/UTF-16 .env files load cleanly."""
-    if path.exists():
-        prefix = path.read_bytes()[:2]
-        if prefix in (b"\xff\xfe", b"\xfe\xff"):
-            return "utf-16"
-    return "utf-8-sig"
+EMBEDDING_MODEL: str = CONFIG_EMBEDDING_MODEL
+DEFAULT_BATCH_SIZE: int = BATCH_SIZE
+DEFAULT_NOTES_DIR: Path = NOTES_DIR
+DEFAULT_DB_DIR: Path = DB_DIR
 
 
 def load_api_key(env_path: Path | None = None) -> str:
     """Load GEMINI_API_KEY from .env/environment and validate it is non-empty."""
-    should_override = not os.getenv("GEMINI_API_KEY", "").strip()
-    if env_path is not None:
-        load_dotenv(
-            dotenv_path=env_path,
-            override=True,
-            encoding=_detect_env_encoding(env_path),
-        )
-    else:
-        if DEFAULT_ENV_PATH.exists():
-            load_dotenv(
-                dotenv_path=DEFAULT_ENV_PATH,
-                override=should_override,
-                encoding=_detect_env_encoding(DEFAULT_ENV_PATH),
-            )
-        load_dotenv(override=False, encoding="utf-8-sig")
-
+    load_project_env(env_path=env_path)
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
         raise RuntimeError(
