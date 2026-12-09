@@ -1,4 +1,4 @@
-"""Grounded CLI and API Q&A powered by retriever.py and Gemini."""
+"""Grounded CLI and API Q&A powered by retriever.py and deterministic Gemini generation."""
 
 import argparse
 from collections import Counter
@@ -8,7 +8,13 @@ from typing import Any
 
 from google.genai import types
 
-from config import GENERATION_MODEL as CONFIG_GENERATION_MODEL
+from api_client import KeyManager, USAGE_MONITOR, call_with_resilience
+from config import (
+    GENERATION_MODEL as CONFIG_GENERATION_MODEL,
+    GENERATION_TEMPERATURE as CONFIG_TEMPERATURE,
+    MAX_HISTORY_CHARS,
+    MAX_HISTORY_TURNS,
+)
 from index import DEFAULT_NOTES_DIR, build_index, create_genai_client
 from retriever import (
     DEFAULT_DB_DIR,
@@ -19,9 +25,10 @@ from retriever import (
 )
 
 GENERATION_MODEL: str = CONFIG_GENERATION_MODEL
+GENERATION_TEMPERATURE: float = CONFIG_TEMPERATURE
 NO_MATCH_RESPONSE: str = (
-    "I cannot answer this because your selected notes do not cover this topic "
-    "(no chunks met the similarity threshold)."
+    "I cannot answer this because your authorized/selected notes do not cover "
+    "this topic (no chunks met the similarity threshold)."
 )
 SYSTEM_PROMPT: str = (
     "You are a strict study-notes assistant. Answer the user's question ONLY "
@@ -36,6 +43,33 @@ SYSTEM_PROMPT: str = (
 def _format_page(page: int | None) -> str:
     """Format an optional 1-based page number for display."""
     return f"page {page}" if page is not None else "page N/A"
+
+
+def format_history(
+    history: list[dict[str, Any]] | None,
+    max_turns: int = MAX_HISTORY_TURNS,
+    max_chars: int = MAX_HISTORY_CHARS,
+) -> str:
+    """Format recent conversation turns within token/character budget."""
+    if not history:
+        return ""
+
+    recent = history[-max_turns:]
+    lines: list[str] = []
+    total_chars = 0
+    for turn in reversed(recent):
+        role = "User" if turn.get("role") == "user" else "Assistant"
+        content = str(turn.get("content", "")).strip()
+        if not content:
+            continue
+        entry = f"{role}: {content}"
+        if total_chars + len(entry) > max_chars and lines:
+            break
+        lines.append(entry)
+        total_chars += len(entry)
+
+    lines.reverse()
+    return "\n".join(lines)
 
 
 def format_context(chunks: list[dict[str, Any]]) -> str:
@@ -54,15 +88,23 @@ def format_context(chunks: list[dict[str, Any]]) -> str:
     return "\n\n".join(sections)
 
 
-def build_prompt(question: str, chunks: list[dict[str, Any]]) -> str:
-    """Build a grounded prompt combining numbered note excerpts and the question."""
+def build_prompt(
+    question: str,
+    chunks: list[dict[str, Any]],
+    history: list[dict[str, Any]] | None = None,
+) -> str:
+    """Build a grounded prompt combining optional conversation history, excerpts, and question."""
     context = format_context(chunks)
-    return (
+    history_block = format_history(history)
+    parts = [
         "Answer the question strictly using the numbered note excerpts below, "
-        "and cite excerpt numbers inline (for example [1], [2]).\n\n"
-        f"Note Excerpts:\n{context}\n\n"
-        f"Question: {question.strip()}"
-    )
+        "and cite excerpt numbers inline (for example [1], [2])."
+    ]
+    if history_block:
+        parts.append(f"Recent Conversation History (for context only):\n{history_block}")
+    parts.append(f"Note Excerpts:\n{context}")
+    parts.append(f"Question: {question.strip()}")
+    return "\n\n".join(parts)
 
 
 def format_citations(chunks: list[dict[str, Any]]) -> str:
@@ -99,40 +141,46 @@ def answer_question(
     model: str = GENERATION_MODEL,
     env_path: Path | None = None,
     document_ids: list[str] | None = None,
+    user_id: str | None = None,
+    history: list[dict[str, Any]] | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
-    """Retrieve matching chunks and generate a grounded, cited answer via Gemini."""
+    """Retrieve matching chunks and generate a deterministic, grounded answer via Gemini."""
     cleaned_question = question.strip()
     if not cleaned_question:
         raise ValueError("Question must not be empty.")
 
-    active_client = (
-        client if client is not None else create_genai_client(env_path=env_path)
-    )
+    key_manager = None if client is not None else KeyManager(env_path=env_path)
     matches = retrieve(
         query=cleaned_question,
         top_k=top_k,
         min_score=min_score,
         db_dir=db_dir,
-        client=active_client,
+        client=client,
         env_path=env_path,
         document_ids=document_ids,
+        user_id=user_id,
     )
     if not matches:
         return NO_MATCH_RESPONSE, []
 
-    prompt = build_prompt(cleaned_question, matches)
-    response = active_client.models.generate_content(
-        model=model,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_PROMPT,
-            temperature=0.2,
+    prompt = build_prompt(cleaned_question, matches, history=history)
+    response = call_with_resilience(
+        lambda active: active.models.generate_content(
+            model=model,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=SYSTEM_PROMPT,
+                temperature=GENERATION_TEMPERATURE,
+            ),
         ),
+        client=client,
+        key_manager=key_manager,
     )
     answer_text = (getattr(response, "text", None) or "").strip()
     if not answer_text:
         raise RuntimeError(f"Model {model} returned an empty response.")
 
+    USAGE_MONITOR.record_generate(prompt, answer_text)
     return answer_text, matches
 
 

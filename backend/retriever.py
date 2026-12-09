@@ -1,7 +1,6 @@
-"""Hybrid semantic (NumPy cosine) + keyword (BM25) retrieval."""
+"""Hybrid semantic (NumPy cosine) + keyword (BM25) retrieval with ACL enforcement."""
 
 from collections import Counter
-import json
 import math
 from pathlib import Path
 import re
@@ -9,13 +8,17 @@ from typing import Any
 
 import numpy as np
 
+from api_client import KeyManager, USAGE_MONITOR, call_with_resilience
 from config import (
     DB_DIR,
     DEFAULT_MIN_SCORE as CONFIG_MIN_SCORE,
     DEFAULT_TOP_K as CONFIG_TOP_K,
     EMBEDDING_MODEL as CONFIG_EMBEDDING_MODEL,
+    ENCRYPTION_AT_REST,
+    MASK_PII_BEFORE_EMBEDDING,
 )
-from index import create_genai_client
+from crypto import get_or_create_fernet, read_encrypted_json, read_encrypted_npy
+from privacy import mask_pii
 
 EMBEDDING_MODEL: str = CONFIG_EMBEDDING_MODEL
 DEFAULT_DB_DIR: Path = DB_DIR
@@ -30,23 +33,37 @@ def tokenize(text: str) -> list[str]:
     return _TOKEN_RE.findall(text.lower())
 
 
+def is_document_authorized(doc: dict[str, Any], user_id: str | None) -> bool:
+    """Enforce document-level access control for user_id."""
+    if not user_id:
+        return True
+    if doc.get("visibility", "private") == "shared":
+        return True
+    if doc.get("owner_id") == user_id:
+        return True
+    allowed = doc.get("allowed_users") or []
+    return user_id in allowed
+
+
 def load_index(
     db_dir: Path | str = DEFAULT_DB_DIR,
 ) -> tuple[np.ndarray, list[dict[str, Any]]]:
-    """Load persisted vectors.npy and chunks.json from db_dir."""
+    """Load persisted vectors and chunks (encrypted or plain) from db_dir."""
     base_dir = Path(db_dir)
+    fernet = get_or_create_fernet(base_dir) if ENCRYPTION_AT_REST else None
     vectors_path = base_dir / "vectors.npy"
     chunks_path = base_dir / "chunks.json"
 
-    if not vectors_path.exists() or not chunks_path.exists():
+    vectors = read_encrypted_npy(vectors_path, fernet=fernet)
+    chunks_exists = chunks_path.exists() or chunks_path.with_suffix(".json.enc").exists()
+    if vectors is None or not chunks_exists:
         raise FileNotFoundError(
             f"Vector index not found in '{base_dir.as_posix()}'. "
             "Upload a document or run index.py first."
         )
 
-    vectors = np.load(vectors_path).astype(np.float32, copy=False)
-    chunks: list[dict[str, Any]] = json.loads(
-        chunks_path.read_text(encoding="utf-8")
+    chunks: list[dict[str, Any]] = read_encrypted_json(
+        chunks_path, fernet=fernet, default=[]
     )
 
     if len(vectors) != len(chunks):
@@ -59,16 +76,46 @@ def load_index(
     return vectors, chunks
 
 
+def load_authorized_doc_ids(
+    db_dir: Path | str,
+    user_id: str | None,
+) -> set[str] | None:
+    """Return authorized document_ids for user_id, or None when no ACL filtering applies."""
+    if not user_id:
+        return None
+    base_dir = Path(db_dir)
+    fernet = get_or_create_fernet(base_dir) if ENCRYPTION_AT_REST else None
+    docs_path = base_dir / "documents.json"
+    if not docs_path.exists() and not docs_path.with_suffix(".json.enc").exists():
+        return None
+
+    docs: list[dict[str, Any]] = read_encrypted_json(
+        docs_path, fernet=fernet, default=[]
+    )
+    return {
+        str(doc["document_id"])
+        for doc in docs
+        if doc.get("document_id") and is_document_authorized(doc, user_id)
+    }
+
+
 def embed_query(
     query: str,
-    client: Any,
+    client: Any | None = None,
     model: str = EMBEDDING_MODEL,
+    key_manager: KeyManager | None = None,
 ) -> np.ndarray:
-    """Embed a single query string into a 1D float32 vector."""
+    """Mask PII in query (if enabled) and embed into a 1D float32 vector."""
     if not query or not query.strip():
         raise ValueError("Query must not be empty.")
 
-    response = client.models.embed_content(model=model, contents=query)
+    prepared_query = mask_pii(query)[0] if MASK_PII_BEFORE_EMBEDDING else query
+    response = call_with_resilience(
+        lambda active: active.models.embed_content(model=model, contents=prepared_query),
+        client=client,
+        key_manager=key_manager,
+    )
+    USAGE_MONITOR.record_embed([prepared_query])
     embeddings = getattr(response, "embeddings", None)
     if not embeddings:
         raise RuntimeError(f"No embedding returned from {model} for query.")
@@ -154,8 +201,9 @@ def retrieve(
     client: Any | None = None,
     env_path: Path | None = None,
     document_ids: list[str] | None = None,
+    user_id: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Return top-k hybrid-ranked chunks scoring >= min_score, optionally scoped to document_ids."""
+    """Return deterministically ranked chunks scoring >= min_score, enforcing ACLs and document_ids."""
     if top_k <= 0:
         raise ValueError(f"top_k must be positive, got {top_k}")
     if not query or not query.strip():
@@ -165,6 +213,20 @@ def retrieve(
     if not chunks:
         return []
 
+    # 1. Enforce retrieval-level access control first
+    authorized_ids = load_authorized_doc_ids(db_dir=db_dir, user_id=user_id)
+    if authorized_ids is not None:
+        if not authorized_ids:
+            return []
+        keep_acl = [
+            i for i, chunk in enumerate(chunks) if chunk.get("document_id") in authorized_ids
+        ]
+        if not keep_acl:
+            return []
+        chunks = [chunks[i] for i in keep_acl]
+        vectors = vectors[keep_acl]
+
+    # 2. Enforce optional user-checked document_ids filter
     if document_ids is not None:
         allowed = set(document_ids)
         if not allowed:
@@ -177,16 +239,24 @@ def retrieve(
         chunks = [chunks[i] for i in keep_indices]
         vectors = vectors[keep_indices]
 
-    active_client = (
-        client if client is not None else create_genai_client(env_path=env_path)
+    key_manager = None if client is not None else KeyManager(env_path=env_path)
+    query_vector = embed_query(
+        query, client=client, model=model, key_manager=key_manager
     )
-    query_vector = embed_query(query, client=active_client, model=model)
     vec_scores = cosine_similarity(vectors, query_vector)
     bm25_raw = compute_bm25_scores(query, [str(c.get("text", "")) for c in chunks])
     bm25_norm = bm25_raw / (bm25_raw + 2.0)
 
     hybrid_scores = np.clip(0.85 * vec_scores + 0.25 * bm25_norm, -1.0, 1.0)
-    ranked_indices = np.argsort(hybrid_scores)[::-1]
+
+    # Deterministic ranking: primary = rounded descending score, tie-breaker = ascending chunk_id
+    ranked_indices = sorted(
+        range(len(chunks)),
+        key=lambda idx: (
+            -round(float(hybrid_scores[idx]), 6),
+            int(chunks[idx].get("chunk_id", idx)),
+        ),
+    )
 
     results: list[dict[str, Any]] = []
     for idx in ranked_indices:
@@ -195,10 +265,10 @@ def retrieve(
             break
         results.append(
             {
-                **chunks[int(idx)],
+                **chunks[idx],
                 "score": score,
-                "vector_score": float(vec_scores[int(idx)]),
-                "bm25_score": float(bm25_norm[int(idx)]),
+                "vector_score": float(vec_scores[idx]),
+                "bm25_score": float(bm25_norm[idx]),
             }
         )
         if len(results) >= top_k:

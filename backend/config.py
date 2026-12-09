@@ -45,6 +45,12 @@ def _parse_csv(raw: str) -> list[str]:
     return [item.strip() for item in raw.split(",") if item.strip()]
 
 
+def _parse_bool(raw: str, default: bool = False) -> bool:
+    if not raw:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
 NOTES_DIR: Path = Path(os.getenv("NOTES_DIR", str(PROJECT_ROOT / "notes")))
 DB_DIR: Path = Path(os.getenv("DB_DIR", str(PROJECT_ROOT / "db")))
 
@@ -54,11 +60,46 @@ CORS_ORIGINS: list[str] = _parse_csv(
     os.getenv("CORS_ORIGINS", "http://127.0.0.1:5173,http://localhost:5173")
 )
 
+# API Keys & Resilience
+GEMINI_API_KEYS: list[str] = _parse_csv(os.getenv("GEMINI_API_KEYS", ""))
+if not GEMINI_API_KEYS and os.getenv("GEMINI_API_KEY", "").strip():
+    GEMINI_API_KEYS = [os.getenv("GEMINI_API_KEY", "").strip()]
+
+API_MAX_RETRIES: int = int(os.getenv("API_MAX_RETRIES", "3"))
+API_RETRY_BASE_SECONDS: float = float(os.getenv("API_RETRY_BASE_SECONDS", "1.0"))
+
+# Models & Deterministic RAG Tuning
 EMBEDDING_MODEL: str = os.getenv("EMBEDDING_MODEL", "gemini-embedding-001")
 GENERATION_MODEL: str = os.getenv("GENERATION_MODEL", "gemini-3.5-flash-lite")
+GENERATION_TEMPERATURE: float = float(os.getenv("GENERATION_TEMPERATURE", "0.0"))
 
 CHUNK_SIZE: int = int(os.getenv("CHUNK_SIZE", "600"))
 CHUNK_OVERLAP: int = int(os.getenv("CHUNK_OVERLAP", "90"))
 DEFAULT_TOP_K: int = int(os.getenv("TOP_K", "5"))
 DEFAULT_MIN_SCORE: float = float(os.getenv("MIN_SCORE", "0.45"))
 BATCH_SIZE: int = int(os.getenv("EMBED_BATCH_SIZE", "50"))
+
+# Document Limits & Queueing
+MAX_DOCUMENTS: int = int(os.getenv("MAX_DOCUMENTS", "50"))
+MAX_CHUNKS_PER_DOC: int = int(os.getenv("MAX_CHUNKS_PER_DOC", "500"))
+MAX_FILE_SIZE_BYTES: int = int(os.getenv("MAX_FILE_SIZE_MB", "25")) * 1024 * 1024
+
+# Features: Chat History & Auto Summarization
+MAX_HISTORY_TURNS: int = int(os.getenv("MAX_HISTORY_TURNS", "6"))
+MAX_HISTORY_CHARS: int = int(os.getenv("MAX_HISTORY_CHARS", "3000"))
+AUTO_SUMMARIZE_ON_UPLOAD: bool = _parse_bool(
+    os.getenv("AUTO_SUMMARIZE_ON_UPLOAD", "true"), default=True
+)
+
+# Security & Privacy
+MASK_PII_BEFORE_EMBEDDING: bool = _parse_bool(
+    os.getenv("MASK_PII_BEFORE_EMBEDDING", "true"), default=True
+)
+ENCRYPTION_AT_REST: bool = _parse_bool(
+    os.getenv("ENCRYPTION_AT_REST", "true"), default=True
+)
+ENCRYPTION_KEY: str = os.getenv("ENCRYPTION_KEY", "").strip()
+TLS_CERT_FILE: str = os.getenv("TLS_CERT_FILE", "").strip()
+TLS_KEY_FILE: str = os.getenv("TLS_KEY_FILE", "").strip()
+RETENTION_DAYS: int = int(os.getenv("RETENTION_DAYS", "30"))
+DEFAULT_USER_ID: str = os.getenv("DEFAULT_USER_ID", "default_user")

@@ -77,11 +77,22 @@ def extract_document_segments(file_path: Path) -> list[tuple[int | None, str]]:
         return [(None, file_path.read_text(encoding="utf-8-sig", errors="replace"))]
 
     if suffix == ".pdf":
-        reader = PdfReader(file_path)
-        return [
-            (page_num, page.extract_text() or "")
-            for page_num, page in enumerate(reader.pages, start=1)
-        ]
+        try:
+            reader = PdfReader(file_path)
+            if getattr(reader, "is_encrypted", False):
+                raise ValueError(
+                    f"PDF '{file_path.name}' is password-protected and cannot be read."
+                )
+            return [
+                (page_num, page.extract_text() or "")
+                for page_num, page in enumerate(reader.pages, start=1)
+            ]
+        except ValueError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(
+                f"Failed to parse PDF '{file_path.name}': {exc}"
+            ) from exc
 
     raise ValueError(f"Unsupported file extension: {file_path.suffix}")
 

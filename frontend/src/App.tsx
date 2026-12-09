@@ -9,10 +9,14 @@ import {
   RagApiError,
   checkHealth,
   clearAllDocuments,
+  clearChatHistory,
   deleteDocument,
+  fetchChatHistory,
   fetchDocumentStatus,
   fetchDocuments,
+  generateFlashcards,
   queryRag,
+  summarizeDocuments,
   uploadDocument,
   validateUploadFile,
   type DocumentStatus,
@@ -26,6 +30,19 @@ function makeId(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
 }
 
+function getOrCreateSessionId(): string {
+  const key = "ask_your_notes_session_id";
+  try {
+    const existing = window.localStorage.getItem(key);
+    if (existing) return existing;
+    const created = `sess_${makeId()}`;
+    window.localStorage.setItem(key, created);
+    return created;
+  } catch {
+    return `sess_${makeId()}`;
+  }
+}
+
 function getFriendlyError(error: unknown, fallback: string): string {
   if (error instanceof RagApiError || error instanceof Error) {
     return error.message || fallback;
@@ -35,12 +52,15 @@ function getFriendlyError(error: unknown, fallback: string): string {
 
 const POLLING_STATUSES: ReadonlySet<DocumentStatus> = new Set([
   "uploading",
+  "queued",
   "chunking",
   "processing",
   "embedding",
 ]);
 
 export default function App() {
+  const [userId, setUserId] = useState("default_user");
+  const [sessionId] = useState(getOrCreateSessionId);
   const [documents, setDocuments] = useState<SessionDocument[]>([]);
   const [selectedDocIds, setSelectedDocIds] = useState<Set<string>>(new Set());
   const [uploadBannerError, setUploadBannerError] = useState<string | null>(
@@ -73,7 +93,12 @@ export default function App() {
   );
 
   const scheduleStatusPoll = useCallback(
-    (localId: string, documentId: string, attempt: number = 0) => {
+    (
+      localId: string,
+      documentId: string,
+      activeUserId: string,
+      attempt: number = 0,
+    ) => {
       clearPollTimer(localId);
       const timerId = window.setTimeout(async () => {
         if (!isMountedRef.current) return;
@@ -89,7 +114,11 @@ export default function App() {
         }
 
         try {
-          const statusRes = await fetchDocumentStatus(documentId);
+          const statusRes = await fetchDocumentStatus(
+            documentId,
+            RAG_API_CONFIG.baseUrl,
+            activeUserId,
+          );
           if (!isMountedRef.current) return;
 
           if (statusRes.status === "ready") {
@@ -97,6 +126,8 @@ export default function App() {
               ...doc,
               status: "ready",
               chunkCount: statusRes.chunkCount ?? doc.chunkCount,
+              summary: statusRes.summary ?? doc.summary,
+              piiRedactedCount: statusRes.piiRedactedCount,
               errorMessage: null,
             }));
             setSelectedDocIds((prev) => {
@@ -121,8 +152,9 @@ export default function App() {
             ...doc,
             status: statusRes.status,
             chunkCount: statusRes.chunkCount ?? doc.chunkCount,
+            piiRedactedCount: statusRes.piiRedactedCount,
           }));
-          scheduleStatusPoll(localId, documentId, attempt + 1);
+          scheduleStatusPoll(localId, documentId, activeUserId, attempt + 1);
         } catch (error) {
           if (!isMountedRef.current) return;
           updateDocument(localId, (doc) => ({
@@ -141,51 +173,70 @@ export default function App() {
     [clearPollTimer, updateDocument],
   );
 
-  const refreshDocumentsFromServer = useCallback(async () => {
-    try {
-      const persisted = await fetchDocuments();
-      if (!isMountedRef.current) return;
+  const refreshStateFromServer = useCallback(
+    async (activeUserId: string) => {
+      try {
+        const [persisted, history] = await Promise.all([
+          fetchDocuments(RAG_API_CONFIG.baseUrl, activeUserId),
+          fetchChatHistory(
+            `${activeUserId}:${sessionId}`,
+            RAG_API_CONFIG.baseUrl,
+            activeUserId,
+          ),
+        ]);
+        if (!isMountedRef.current) return;
 
-      const mapped: SessionDocument[] = persisted.map((item) => ({
-        localId: item.documentId,
-        documentId: item.documentId,
-        filename: item.filename,
-        sizeBytes: item.sizeBytes,
-        status: item.status,
-        chunkCount: item.chunkCount,
-        errorMessage: item.error,
-      }));
-      setDocuments(mapped);
+        const mapped: SessionDocument[] = persisted.map((item) => ({
+          localId: item.documentId,
+          documentId: item.documentId,
+          filename: item.filename,
+          sizeBytes: item.sizeBytes,
+          status: item.status,
+          chunkCount: item.chunkCount,
+          summary: item.summary,
+          piiRedactedCount: item.piiRedactedCount,
+          errorMessage: item.error,
+        }));
+        setDocuments(mapped);
 
-      const readyIds = mapped
-        .filter((d) => d.status === "ready" && d.documentId !== null)
-        .map((d) => d.documentId!);
-      setSelectedDocIds((prev) =>
-        prev.size === 0 ? new Set(readyIds) : prev,
-      );
+        const readyIds = mapped
+          .filter((d) => d.status === "ready" && d.documentId !== null)
+          .map((d) => d.documentId!);
+        setSelectedDocIds(new Set(readyIds));
 
-      for (const doc of mapped) {
-        if (doc.documentId && POLLING_STATUSES.has(doc.status)) {
-          scheduleStatusPoll(doc.localId, doc.documentId, 0);
+        setMessages(
+          history.map((turn, idx) => ({
+            id: `hist-${idx}-${makeId()}`,
+            role: turn.role,
+            content: turn.content,
+            sources: turn.sources,
+          })),
+        );
+
+        for (const doc of mapped) {
+          if (doc.documentId && POLLING_STATUSES.has(doc.status)) {
+            scheduleStatusPoll(doc.localId, doc.documentId, activeUserId, 0);
+          }
         }
+      } catch {
+        // Handled by health polling
       }
-    } catch {
-      // Offline state is handled by health polling.
-    }
-  }, [scheduleStatusPoll]);
+    },
+    [scheduleStatusPoll, sessionId],
+  );
 
   useEffect(() => {
     isMountedRef.current = true;
     let active = true;
 
-    async function pollHealth(loadDocsOnConnect: boolean) {
+    async function pollHealth(loadInitial: boolean) {
       try {
-        const info = await checkHealth();
+        const info = await checkHealth(RAG_API_CONFIG.baseUrl, userId);
         if (!active || !isMountedRef.current) return;
         setBackendOnline(true);
         setHealthInfo(info);
-        if (loadDocsOnConnect) {
-          void refreshDocumentsFromServer();
+        if (loadInitial) {
+          void refreshStateFromServer(userId);
         }
       } catch {
         if (!active || !isMountedRef.current) return;
@@ -210,11 +261,11 @@ export default function App() {
       }
       timers.clear();
     };
-  }, [refreshDocumentsFromServer]);
+  }, [refreshStateFromServer, userId]);
 
   async function startUpload(localId: string, file: File) {
     try {
-      const result = await uploadDocument(file);
+      const result = await uploadDocument(file, RAG_API_CONFIG.baseUrl, userId);
       if (!isMountedRef.current) return;
 
       if (result.duplicate && result.message) {
@@ -247,7 +298,7 @@ export default function App() {
           return next;
         });
       } else if (POLLING_STATUSES.has(result.status)) {
-        scheduleStatusPoll(localId, result.documentId, 0);
+        scheduleStatusPoll(localId, result.documentId, userId, 0);
       }
     } catch (error) {
       if (!isMountedRef.current) return;
@@ -289,6 +340,8 @@ export default function App() {
       sizeBytes: file.size,
       status: "uploading",
       chunkCount: null,
+      summary: null,
+      piiRedactedCount: 0,
       errorMessage: null,
       file,
     }));
@@ -327,7 +380,7 @@ export default function App() {
         return next;
       });
       try {
-        await deleteDocument(docId);
+        await deleteDocument(docId, RAG_API_CONFIG.baseUrl, userId);
       } catch (error) {
         setUploadBannerError(
           getFriendlyError(error, `Failed to remove "${target.filename}".`),
@@ -341,7 +394,7 @@ export default function App() {
       clearPollTimer(doc.localId);
     }
     try {
-      await clearAllDocuments();
+      await clearAllDocuments(RAG_API_CONFIG.baseUrl, userId);
       setDocuments([]);
       setSelectedDocIds(new Set());
       setUploadNotice(null);
@@ -375,6 +428,16 @@ export default function App() {
     setSelectedDocIds(new Set());
   }
 
+  function getScopedIds(): string[] | null {
+    const readyIds = documents
+      .filter((d) => d.status === "ready" && d.documentId !== null)
+      .map((d) => d.documentId!);
+    if (readyIds.length > 0 && selectedDocIds.size < readyIds.length) {
+      return Array.from(selectedDocIds);
+    }
+    return null;
+  }
+
   async function handleAskQuestion(question: string) {
     const userMessage: ChatMessage = {
       id: makeId(),
@@ -384,16 +447,14 @@ export default function App() {
     setMessages((prev) => [...prev, userMessage]);
     setIsAnswering(true);
 
-    const readyIds = documents
-      .filter((d) => d.status === "ready" && d.documentId !== null)
-      .map((d) => d.documentId!);
-    const scopedIds =
-      readyIds.length > 0 && selectedDocIds.size < readyIds.length
-        ? Array.from(selectedDocIds)
-        : null;
-
     try {
-      const result = await queryRag(question, RAG_API_CONFIG.baseUrl, scopedIds);
+      const result = await queryRag(
+        question,
+        RAG_API_CONFIG.baseUrl,
+        getScopedIds(),
+        `${userId}:${sessionId}`,
+        userId,
+      );
       if (!isMountedRef.current) return;
 
       setMessages((prev) => [
@@ -427,6 +488,110 @@ export default function App() {
     }
   }
 
+  async function handleSummarize(docIds?: string[] | null, label?: string) {
+    const promptLabel = label
+      ? `Summarize "${label}"`
+      : "Summarize selected documents";
+    setMessages((prev) => [
+      ...prev,
+      { id: makeId(), role: "user", content: promptLabel },
+    ]);
+    setIsAnswering(true);
+
+    try {
+      const targetIds = docIds !== undefined ? docIds : getScopedIds();
+      const res = await summarizeDocuments(
+        targetIds,
+        RAG_API_CONFIG.baseUrl,
+        userId,
+      );
+      if (!isMountedRef.current) return;
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: makeId(),
+          role: "assistant",
+          content: res.summary,
+          sources: res.sources,
+        },
+      ]);
+    } catch (error) {
+      if (!isMountedRef.current) return;
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: makeId(),
+          role: "assistant",
+          content: "",
+          errorMessage: getFriendlyError(error, "Failed to summarize documents."),
+        },
+      ]);
+    } finally {
+      if (isMountedRef.current) setIsAnswering(false);
+    }
+  }
+
+  async function handleGenerateFlashcards() {
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: makeId(),
+        role: "user",
+        content: "Generate flashcards from selected documents",
+      },
+    ]);
+    setIsAnswering(true);
+
+    try {
+      const res = await generateFlashcards(
+        getScopedIds(),
+        5,
+        RAG_API_CONFIG.baseUrl,
+        userId,
+      );
+      if (!isMountedRef.current) return;
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: makeId(),
+          role: "assistant",
+          content: `Generated ${res.flashcards.length} flashcards from your notes:`,
+          flashcards: res.flashcards,
+          sources: res.sources,
+        },
+      ]);
+    } catch (error) {
+      if (!isMountedRef.current) return;
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: makeId(),
+          role: "assistant",
+          content: "",
+          errorMessage: getFriendlyError(
+            error,
+            "Failed to generate flashcards.",
+          ),
+        },
+      ]);
+    } finally {
+      if (isMountedRef.current) setIsAnswering(false);
+    }
+  }
+
+  async function handleClearChat() {
+    setMessages([]);
+    try {
+      await clearChatHistory(
+        `${userId}:${sessionId}`,
+        RAG_API_CONFIG.baseUrl,
+        userId,
+      );
+    } catch {
+      // Ignore if offline
+    }
+  }
+
   const readyDocs = documents.filter(
     (d) => d.status === "ready" && d.documentId !== null,
   );
@@ -450,6 +615,7 @@ export default function App() {
         onToggleDocSelection={handleToggleDocSelection}
         onSelectAllReady={handleSelectAllReady}
         onSelectNone={handleSelectNone}
+        onSummarizeDocument={(docId, name) => void handleSummarize([docId], name)}
       />
       <ChatPanel
         messages={messages}
@@ -458,8 +624,14 @@ export default function App() {
         selectedCount={selectedReadyCount}
         backendOnline={backendOnline}
         healthInfo={healthInfo}
+        userId={userId}
+        onUserIdChange={(nextUser) => {
+          setUserId(nextUser);
+        }}
         onAskQuestion={handleAskQuestion}
-        onClearChat={() => setMessages([])}
+        onSummarizeSelected={() => void handleSummarize()}
+        onGenerateFlashcards={() => void handleGenerateFlashcards()}
+        onClearChat={() => void handleClearChat()}
       />
     </div>
   );

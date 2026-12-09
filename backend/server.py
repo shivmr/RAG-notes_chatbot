@@ -1,4 +1,4 @@
-"""Zero-framework HTTP API server for the Ask Your Notes RAG backend."""
+"""Zero-framework HTTP/HTTPS API server for the Ask Your Notes RAG backend."""
 
 import argparse
 from email.parser import BytesParser
@@ -7,17 +7,32 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import ssl
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
+from api_client import ApiCallError, USAGE_MONITOR
 from ask import NO_MATCH_RESPONSE, answer_question
 from chunker import SUPPORTED_EXTENSIONS
-from config import API_HOST, API_PORT, CORS_ORIGINS, DB_DIR, NOTES_DIR
+from config import (
+    API_HOST,
+    API_PORT,
+    CORS_ORIGINS,
+    DB_DIR,
+    DEFAULT_USER_ID,
+    ENCRYPTION_AT_REST,
+    MASK_PII_BEFORE_EMBEDDING,
+    MAX_FILE_SIZE_BYTES,
+    NOTES_DIR,
+    TLS_CERT_FILE,
+    TLS_KEY_FILE,
+)
 from store import DocumentStore
+from study import generate_flashcards, summarize_chunks
 
 DEFAULT_HOST: str = API_HOST
 DEFAULT_PORT: int = API_PORT
-MAX_UPLOAD_BYTES: int = 25 * 1024 * 1024
+MAX_UPLOAD_BYTES: int = MAX_FILE_SIZE_BYTES
 
 
 def _parse_multipart_file(content_type: str, body: bytes) -> tuple[str, bytes]:
@@ -47,6 +62,21 @@ def _resolve_cors_origin(request_origin: str | None) -> str:
     return CORS_ORIGINS[0] if CORS_ORIGINS else "*"
 
 
+def _format_sources(matches: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {
+            "citation_id": idx,
+            "document_id": match.get("document_id"),
+            "source": match.get("source", "unknown"),
+            "page": match.get("page"),
+            "chunk_index": match.get("chunk_index", match.get("chunk_id")),
+            "score": round(float(match.get("score", 0.0)), 4),
+            "text": match.get("text", ""),
+        }
+        for idx, match in enumerate(matches, start=1)
+    ]
+
+
 def make_handler(store: DocumentStore) -> type[BaseHTTPRequestHandler]:
     """Create a request handler class bound to the given DocumentStore."""
 
@@ -56,6 +86,10 @@ def make_handler(store: DocumentStore) -> type[BaseHTTPRequestHandler]:
         def log_message(self, format: str, *args: Any) -> None:
             print(f"[backend] {self.address_string()} - {format % args}")
 
+        def _get_user_id(self) -> str:
+            raw = self.headers.get("X-User-Id", "").strip()
+            return raw or DEFAULT_USER_ID
+
         def _send_cors_headers(self) -> None:
             allow_origin = _resolve_cors_origin(self.headers.get("Origin"))
             self.send_header("Access-Control-Allow-Origin", allow_origin)
@@ -63,7 +97,9 @@ def make_handler(store: DocumentStore) -> type[BaseHTTPRequestHandler]:
             self.send_header(
                 "Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS"
             )
-            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header(
+                "Access-Control-Allow-Headers", "Content-Type, X-User-Id, X-Visibility"
+            )
 
         def _send_json(self, status: int, payload: dict[str, Any]) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -83,6 +119,13 @@ def make_handler(store: DocumentStore) -> type[BaseHTTPRequestHandler]:
                 raise ValueError("Request body exceeds maximum allowed size.")
             return self.rfile.read(length)
 
+        def _read_json_body(self) -> dict[str, Any]:
+            body = self._read_body()
+            data = json.loads(body.decode("utf-8")) if body else {}
+            if not isinstance(data, dict):
+                raise ValueError("JSON body must be an object.")
+            return data
+
         def do_OPTIONS(self) -> None:
             self.send_response(HTTPStatus.NO_CONTENT)
             self._send_cors_headers()
@@ -90,25 +133,61 @@ def make_handler(store: DocumentStore) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
 
         def do_GET(self) -> None:
-            path = urlparse(self.path).path.rstrip("/") or "/"
+            parsed = urlparse(self.path)
+            path = parsed.path.rstrip("/") or "/"
+            user_id = self._get_user_id()
+
             if path == "/health":
-                self._send_json(HTTPStatus.OK, {"status": "ok", **store.get_stats()})
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "status": "ok",
+                        **store.get_stats(user_id=user_id),
+                        "encryption_at_rest": ENCRYPTION_AT_REST,
+                        "pii_masking": MASK_PII_BEFORE_EMBEDDING,
+                        "usage": USAGE_MONITOR.snapshot(),
+                    },
+                )
+                return
+
+            if path == "/usage":
+                self._send_json(HTTPStatus.OK, USAGE_MONITOR.snapshot())
                 return
 
             if path == "/documents":
-                self._send_json(HTTPStatus.OK, {"documents": store.list_documents()})
+                self._send_json(
+                    HTTPStatus.OK, {"documents": store.list_documents(user_id=user_id)}
+                )
                 return
 
             if path.startswith("/documents/") and path.endswith("/status"):
                 doc_id = unquote(path[len("/documents/") : -len("/status")].strip("/"))
-                doc = store.get_document(doc_id)
+                doc = store.get_document(doc_id, user_id=user_id)
                 if doc is None:
                     self._send_json(
                         HTTPStatus.NOT_FOUND,
-                        {"detail": f"Document '{doc_id}' was not found."},
+                        {"detail": f"Document '{doc_id}' was not found or unauthorized."},
                     )
                     return
                 self._send_json(HTTPStatus.OK, doc)
+                return
+
+            if path == "/chat/history":
+                params = parse_qs(parsed.query)
+                session_id = (params.get("session_id") or [""])[0].strip()
+                if not session_id:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"detail": "session_id query parameter is required."},
+                    )
+                    return
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "session_id": session_id,
+                        "messages": store.get_chat_history(session_id),
+                    },
+                )
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"detail": "Endpoint not found."})
@@ -121,12 +200,33 @@ def make_handler(store: DocumentStore) -> type[BaseHTTPRequestHandler]:
             if path == "/query":
                 self._handle_query()
                 return
+            if path == "/study/summarize":
+                self._handle_summarize()
+                return
+            if path == "/study/flashcards":
+                self._handle_flashcards()
+                return
+            if path == "/admin/purge-expired":
+                purged = store.purge_expired_documents()
+                self._send_json(HTTPStatus.OK, {"purged": purged})
+                return
             self._send_json(HTTPStatus.NOT_FOUND, {"detail": "Endpoint not found."})
 
         def do_DELETE(self) -> None:
-            path = urlparse(self.path).path.rstrip("/") or "/"
+            parsed = urlparse(self.path)
+            path = parsed.path.rstrip("/") or "/"
+            user_id = self._get_user_id()
+
+            if path == "/chat/history":
+                params = parse_qs(parsed.query)
+                session_id = (params.get("session_id") or [""])[0].strip()
+                if session_id:
+                    store.clear_chat_history(session_id)
+                self._send_json(HTTPStatus.OK, {"cleared": True})
+                return
+
             if path == "/documents":
-                store.clear_all()
+                store.clear_all(user_id=user_id)
                 self._send_json(HTTPStatus.OK, {"cleared": True})
                 return
 
@@ -137,10 +237,10 @@ def make_handler(store: DocumentStore) -> type[BaseHTTPRequestHandler]:
                         HTTPStatus.NOT_FOUND, {"detail": "Endpoint not found."}
                     )
                     return
-                if not store.delete_document(doc_id):
+                if not store.delete_document(doc_id, user_id=user_id):
                     self._send_json(
                         HTTPStatus.NOT_FOUND,
-                        {"detail": f"Document '{doc_id}' was not found."},
+                        {"detail": f"Document '{doc_id}' was not found or unauthorized."},
                     )
                     return
                 self._send_json(
@@ -151,6 +251,8 @@ def make_handler(store: DocumentStore) -> type[BaseHTTPRequestHandler]:
             self._send_json(HTTPStatus.NOT_FOUND, {"detail": "Endpoint not found."})
 
         def _handle_upload(self) -> None:
+            user_id = self._get_user_id()
+            visibility = self.headers.get("X-Visibility", "private").strip().lower()
             content_type = self.headers.get("Content-Type", "")
             if "multipart/form-data" not in content_type.lower():
                 self._send_json(
@@ -195,11 +297,21 @@ def make_handler(store: DocumentStore) -> type[BaseHTTPRequestHandler]:
             if len(file_bytes) > MAX_UPLOAD_BYTES:
                 self._send_json(
                     HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
-                    {"detail": f"File '{safe_name}' exceeds the 25 MB limit."},
+                    {"detail": f"File '{safe_name}' exceeds the upload size limit."},
                 )
                 return
 
-            record, dup_info, saved_path = store.prepare_upload(safe_name, file_bytes)
+            try:
+                record, dup_info, saved_path = store.prepare_upload(
+                    safe_name,
+                    file_bytes,
+                    owner_id=user_id,
+                    visibility=visibility,
+                )
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"detail": str(exc)})
+                return
+
             if saved_path is None:
                 self._send_json(HTTPStatus.OK, {**record, **dup_info})
                 return
@@ -207,15 +319,21 @@ def make_handler(store: DocumentStore) -> type[BaseHTTPRequestHandler]:
             store.index_document_async(record["document_id"], saved_path)
             self._send_json(HTTPStatus.ACCEPTED, {**record, **dup_info})
 
+        def _parse_doc_ids(self, payload: dict[str, Any]) -> list[str] | None:
+            raw_doc_ids = payload.get("document_ids")
+            if raw_doc_ids is None:
+                return None
+            if not isinstance(raw_doc_ids, list):
+                raise ValueError("document_ids must be a list of strings.")
+            return [str(item) for item in raw_doc_ids]
+
         def _handle_query(self) -> None:
+            user_id = self._get_user_id()
             try:
-                body = self._read_body()
-                payload = json.loads(body.decode("utf-8")) if body else {}
-            except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-                self._send_json(
-                    HTTPStatus.BAD_REQUEST,
-                    {"detail": "Request body must be valid JSON."},
-                )
+                payload = self._read_json_body()
+                document_ids = self._parse_doc_ids(payload)
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"detail": str(exc)})
                 return
 
             question = str(payload.get("question", "")).strip()
@@ -226,16 +344,8 @@ def make_handler(store: DocumentStore) -> type[BaseHTTPRequestHandler]:
                 )
                 return
 
-            raw_doc_ids = payload.get("document_ids")
-            document_ids: list[str] | None = None
-            if raw_doc_ids is not None:
-                if not isinstance(raw_doc_ids, list):
-                    self._send_json(
-                        HTTPStatus.BAD_REQUEST,
-                        {"detail": "document_ids must be a list of strings."},
-                    )
-                    return
-                document_ids = [str(item) for item in raw_doc_ids]
+            session_id = str(payload.get("session_id", "")).strip()
+            history = store.get_chat_history(session_id) if session_id else None
 
             try:
                 answer_text, matches = answer_question(
@@ -243,6 +353,8 @@ def make_handler(store: DocumentStore) -> type[BaseHTTPRequestHandler]:
                     db_dir=store.db_dir,
                     client=store.client,
                     document_ids=document_ids,
+                    user_id=user_id,
+                    history=history,
                 )
             except FileNotFoundError:
                 self._send_json(
@@ -256,6 +368,14 @@ def make_handler(store: DocumentStore) -> type[BaseHTTPRequestHandler]:
                     },
                 )
                 return
+            except ApiCallError as exc:
+                status = (
+                    HTTPStatus.TOO_MANY_REQUESTS
+                    if exc.category == "rate_limit"
+                    else HTTPStatus.BAD_GATEWAY
+                )
+                self._send_json(status, {"detail": str(exc)})
+                return
             except Exception as exc:  # noqa: BLE001
                 self._send_json(
                     HTTPStatus.INTERNAL_SERVER_ERROR,
@@ -263,24 +383,111 @@ def make_handler(store: DocumentStore) -> type[BaseHTTPRequestHandler]:
                 )
                 return
 
-            sources = [
-                {
-                    "citation_id": idx,
-                    "document_id": match.get("document_id"),
-                    "source": match.get("source", "unknown"),
-                    "page": match.get("page"),
-                    "chunk_index": match.get("chunk_index", match.get("chunk_id")),
-                    "score": round(float(match.get("score", 0.0)), 4),
-                    "text": match.get("text", ""),
-                }
-                for idx, match in enumerate(matches, start=1)
-            ]
+            sources = _format_sources(matches)
             if not sources and not answer_text:
                 answer_text = NO_MATCH_RESPONSE
+
+            if session_id:
+                store.append_chat_messages(
+                    session_id,
+                    [
+                        {"role": "user", "content": question},
+                        {
+                            "role": "assistant",
+                            "content": answer_text,
+                            "sources": sources,
+                        },
+                    ],
+                )
 
             self._send_json(
                 HTTPStatus.OK,
                 {"answer": answer_text, "sources": sources},
+            )
+
+        def _handle_summarize(self) -> None:
+            user_id = self._get_user_id()
+            try:
+                payload = self._read_json_body()
+                document_ids = self._parse_doc_ids(payload)
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"detail": str(exc)})
+                return
+
+            chunks = store.get_chunks_for_documents(
+                document_ids=document_ids, user_id=user_id
+            )
+            if not chunks:
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "summary": "No authorized ready documents are available to summarize.",
+                        "sources": [],
+                    },
+                )
+                return
+
+            title = (
+                "the selected document"
+                if document_ids and len(document_ids) == 1
+                else "the selected documents"
+            )
+            try:
+                summary_text, sampled = summarize_chunks(
+                    chunks, title=title, client=store.client
+                )
+            except ApiCallError as exc:
+                self._send_json(HTTPStatus.BAD_GATEWAY, {"detail": str(exc)})
+                return
+            except Exception as exc:  # noqa: BLE001
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {"detail": str(exc) or "Summarization failed."},
+                )
+                return
+
+            self._send_json(
+                HTTPStatus.OK,
+                {"summary": summary_text, "sources": _format_sources(sampled)},
+            )
+
+        def _handle_flashcards(self) -> None:
+            user_id = self._get_user_id()
+            try:
+                payload = self._read_json_body()
+                document_ids = self._parse_doc_ids(payload)
+                count = int(payload.get("count", 5))
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"detail": str(exc)})
+                return
+
+            chunks = store.get_chunks_for_documents(
+                document_ids=document_ids, user_id=user_id
+            )
+            if not chunks:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"detail": "No authorized ready documents available for flashcards."},
+                )
+                return
+
+            try:
+                cards, sampled = generate_flashcards(
+                    chunks, count=count, client=store.client
+                )
+            except ApiCallError as exc:
+                self._send_json(HTTPStatus.BAD_GATEWAY, {"detail": str(exc)})
+                return
+            except Exception as exc:  # noqa: BLE001
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {"detail": str(exc) or "Flashcard generation failed."},
+                )
+                return
+
+            self._send_json(
+                HTTPStatus.OK,
+                {"flashcards": cards, "sources": _format_sources(sampled)},
             )
 
     return RagRequestHandler
@@ -294,22 +501,33 @@ def create_server(
     client: Any | None = None,
     sync_on_start: bool = True,
 ) -> ThreadingHTTPServer:
-    """Create a configured ThreadingHTTPServer backed by DocumentStore."""
+    """Create a configured HTTP/HTTPS ThreadingHTTPServer backed by DocumentStore."""
     store = DocumentStore(notes_dir=notes_dir, db_dir=db_dir, client=client)
     if sync_on_start:
         store.sync_notes_dir_async()
-    return ThreadingHTTPServer((host, port), make_handler(store))
+    server = ThreadingHTTPServer((host, port), make_handler(store))
+
+    if TLS_CERT_FILE and TLS_KEY_FILE:
+        cert_path = Path(TLS_CERT_FILE)
+        key_path = Path(TLS_KEY_FILE)
+        if cert_path.exists() and key_path.exists():
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+            server.socket = ctx.wrap_socket(server.socket, server_side=True)
+
+    return server
 
 
 def main() -> None:
-    """CLI entry point to start the RAG backend HTTP server."""
-    parser = argparse.ArgumentParser(description="Run the RAG backend HTTP server.")
+    """CLI entry point to start the RAG backend server."""
+    parser = argparse.ArgumentParser(description="Run the RAG backend server.")
     parser.add_argument("--host", default=DEFAULT_HOST)
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     args = parser.parse_args()
 
+    scheme = "https" if (TLS_CERT_FILE and TLS_KEY_FILE) else "http"
     server = create_server(host=args.host, port=args.port)
-    print(f"RAG backend listening on http://{args.host}:{args.port}")
+    print(f"RAG backend listening on {scheme}://{args.host}:{args.port}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

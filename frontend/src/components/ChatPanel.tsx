@@ -9,6 +9,7 @@ import {
 import {
   RAG_API_CONFIG,
   validateQuestion,
+  type FlashcardItem,
   type HealthResponse,
   type SourceReference,
 } from "../services/ragApi";
@@ -18,6 +19,7 @@ export interface ChatMessage {
   role: "user" | "assistant";
   content: string;
   sources?: SourceReference[];
+  flashcards?: FlashcardItem[];
   errorMessage?: string;
   retryQuestion?: string;
 }
@@ -34,11 +36,15 @@ interface ChatPanelProps {
   selectedCount: number;
   backendOnline: boolean;
   healthInfo: HealthResponse | null;
+  userId: string;
+  onUserIdChange: (userId: string) => void;
   onAskQuestion: (question: string) => void;
+  onSummarizeSelected: () => void;
+  onGenerateFlashcards: () => void;
   onClearChat: () => void;
 }
 
-const STUDY_ACTIONS = [
+const PROMPT_STUDY_ACTIONS = [
   {
     label: "Generate Key Terms",
     prompt:
@@ -67,13 +73,18 @@ export function ChatPanel({
   selectedCount,
   backendOnline,
   healthInfo,
+  userId,
+  onUserIdChange,
   onAskQuestion,
+  onSummarizeSelected,
+  onGenerateFlashcards,
   onClearChat,
 }: ChatPanelProps) {
   const [question, setQuestion] = useState("");
   const [inputError, setInputError] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [activePassage, setActivePassage] = useState<ActivePassage | null>(null);
+  const [revealedCards, setRevealedCards] = useState<Set<string>>(new Set());
   const threadEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -123,6 +134,15 @@ export function ChatPanel({
     } catch {
       setCopiedId(null);
     }
+  }
+
+  function toggleCardReveal(cardKey: string) {
+    setRevealedCards((prev) => {
+      const next = new Set(prev);
+      if (next.has(cardKey)) next.delete(cardKey);
+      else next.add(cardKey);
+      return next;
+    });
   }
 
   function renderCitedText(msg: ChatMessage) {
@@ -179,16 +199,28 @@ export function ChatPanel({
         <div>
           <h1>Ask Your Notes</h1>
           <p className="muted-text">
-            {scopeHint}. Click any citation chip like <code>[1]</code> to inspect
-            the exact source passage.
+            {scopeHint}. Click citation chips like <code>[1]</code> to inspect
+            source passages.
           </p>
         </div>
         <div className="header-right">
+          <label className="user-selector" title="Active user for retrieval access control">
+            <span>User:</span>
+            <select
+              value={userId}
+              onChange={(e) => onUserIdChange(e.target.value)}
+              aria-label="Active user profile"
+            >
+              <option value="default_user">default_user</option>
+              <option value="alice">alice</option>
+              <option value="bob">bob</option>
+            </select>
+          </label>
           <span
             className={`backend-pill ${backendOnline ? "is-online" : "is-offline"}`}
             title={
               backendOnline && healthInfo
-                ? `Connected to ${RAG_API_CONFIG.baseUrl} (${healthInfo.readyDocuments} docs, ${healthInfo.chunks} passages)`
+                ? `Connected (${healthInfo.readyDocuments} docs, ${healthInfo.chunks} passages, encryption: ${healthInfo.encryptionAtRest ? "on" : "off"}, PII mask: ${healthInfo.piiMasking ? "on" : "off"})`
                 : `Cannot reach ${RAG_API_CONFIG.baseUrl}`
             }
           >
@@ -299,6 +331,40 @@ export function ChatPanel({
                       </div>
                     )}
 
+                    {msg.flashcards && msg.flashcards.length > 0 && (
+                      <div className="flashcards-grid" aria-label="Generated flashcards">
+                        {msg.flashcards.map((card, idx) => {
+                          const key = `${msg.id}-card-${idx}`;
+                          const revealed = revealedCards.has(key);
+                          return (
+                            <div key={key} className="flashcard">
+                              <div className="flashcard-q">
+                                <strong>Q{idx + 1}:</strong> {card.question}
+                              </div>
+                              {revealed ? (
+                                <div className="flashcard-a">
+                                  <strong>A:</strong> {card.answer}
+                                  {card.source && (
+                                    <div className="flashcard-src">
+                                      Source: {card.source}
+                                      {card.page !== null ? ` (p.${card.page})` : ""}
+                                    </div>
+                                  )}
+                                </div>
+                              ) : null}
+                              <button
+                                type="button"
+                                className="link-button"
+                                onClick={() => toggleCardReveal(key)}
+                              >
+                                {revealed ? "Hide answer" : "Show answer"}
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
                     {msg.role === "assistant" &&
                       !msg.errorMessage &&
                       msg.sources !== undefined && (
@@ -376,7 +442,7 @@ export function ChatPanel({
 
           <form className="chat-composer" onSubmit={handleSubmit} noValidate>
             <div className="study-actions-bar" aria-label="Study actions">
-              {STUDY_ACTIONS.map((action) => (
+              {PROMPT_STUDY_ACTIONS.map((action) => (
                 <button
                   key={action.label}
                   type="button"
@@ -387,6 +453,22 @@ export function ChatPanel({
                   {action.label}
                 </button>
               ))}
+              <button
+                type="button"
+                className="study-action-btn"
+                disabled={isAnswering || readyCount === 0 || selectedCount === 0}
+                onClick={onSummarizeSelected}
+              >
+                Summarize Selected
+              </button>
+              <button
+                type="button"
+                className="study-action-btn"
+                disabled={isAnswering || readyCount === 0 || selectedCount === 0}
+                onClick={onGenerateFlashcards}
+              >
+                Generate Flashcards
+              </button>
             </div>
 
             {inputError && (

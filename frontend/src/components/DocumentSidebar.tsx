@@ -8,6 +8,8 @@ export interface SessionDocument {
   sizeBytes: number;
   status: DocumentStatus;
   chunkCount: number | null;
+  summary: string | null;
+  piiRedactedCount: number;
   errorMessage: string | null;
   file?: File;
 }
@@ -26,10 +28,12 @@ interface DocumentSidebarProps {
   onToggleDocSelection: (documentId: string) => void;
   onSelectAllReady: () => void;
   onSelectNone: () => void;
+  onSummarizeDocument: (documentId: string, filename: string) => void;
 }
 
 const STATUS_LABELS: Record<DocumentStatus, string> = {
   uploading: "Uploading",
+  queued: "Queued",
   chunking: "Chunking",
   processing: "Processing",
   embedding: "Embedding",
@@ -39,6 +43,7 @@ const STATUS_LABELS: Record<DocumentStatus, string> = {
 
 const ACTIVE_STATUSES: ReadonlySet<DocumentStatus> = new Set([
   "uploading",
+  "queued",
   "chunking",
   "processing",
   "embedding",
@@ -65,9 +70,13 @@ export function DocumentSidebar({
   onToggleDocSelection,
   onSelectAllReady,
   onSelectNone,
+  onSummarizeDocument,
 }: DocumentSidebarProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [isDragging, setIsDragging] = useState(false);
+  const [expandedSummaries, setExpandedSummaries] = useState<Set<string>>(
+    new Set(),
+  );
 
   const readyDocs = documents.filter(
     (d) => d.status === "ready" && d.documentId !== null,
@@ -94,13 +103,22 @@ export function DocumentSidebar({
     }
   }
 
+  function toggleSummary(localId: string) {
+    setExpandedSummaries((prev) => {
+      const next = new Set(prev);
+      if (next.has(localId)) next.delete(localId);
+      else next.add(localId);
+      return next;
+    });
+  }
+
   return (
     <aside className="sidebar" aria-label="Document upload and status">
       <div className="sidebar-header">
         <h2>Documents</h2>
         <p className="muted-text">
-          Upload {RAG_API_CONFIG.acceptedExtensions.join(", ")} files. Check the
-          files you want to search in chat.
+          Upload {RAG_API_CONFIG.acceptedExtensions.join(", ")} files (batch
+          queue supported). Check files to scope search.
         </p>
       </div>
 
@@ -130,7 +148,7 @@ export function DocumentSidebar({
           + Upload Documents
         </button>
         <span className="dropzone-hint">
-          or drag &amp; drop here (max 25 MB, persisted on disk)
+          Drag &amp; drop 1–15 PDFs or notes (encrypted &amp; PII-masked)
         </span>
       </div>
 
@@ -208,8 +226,8 @@ export function DocumentSidebar({
         <div className="empty-docs">
           <p>No documents indexed yet.</p>
           <p className="muted-text">
-            Upload your study notes above—files stay saved even if you restart
-            the backend.
+            Uploaded files are encrypted at rest and stay available after
+            restarts.
           </p>
         </div>
       ) : (
@@ -221,6 +239,7 @@ export function DocumentSidebar({
               doc.documentId !== null &&
               selectedDocIds.has(doc.documentId);
             const isActive = ACTIVE_STATUSES.has(doc.status);
+            const summaryOpen = expandedSummaries.has(doc.localId);
 
             return (
               <li key={doc.localId} className={`doc-card status-${doc.status}`}>
@@ -259,6 +278,20 @@ export function DocumentSidebar({
                     <span>→</span>
                     <span
                       className={
+                        doc.status === "queued"
+                          ? "stage active"
+                          : doc.status === "chunking" ||
+                              doc.status === "processing" ||
+                              doc.status === "embedding"
+                            ? "stage done"
+                            : "stage"
+                      }
+                    >
+                      Queue
+                    </span>
+                    <span>→</span>
+                    <span
+                      className={
                         doc.status === "chunking" || doc.status === "processing"
                           ? "stage active"
                           : doc.status === "embedding"
@@ -285,17 +318,48 @@ export function DocumentSidebar({
                     {doc.status === "ready" && doc.chunkCount !== null && (
                       <span>· {doc.chunkCount} passages</span>
                     )}
+                    {doc.piiRedactedCount > 0 && (
+                      <span className="pii-pill">
+                        {doc.piiRedactedCount} PII masked
+                      </span>
+                    )}
                   </div>
                   {doc.status !== "failed" && !isActive && (
-                    <button
-                      type="button"
-                      className="link-button muted-link"
-                      onClick={() => onRemoveDocument(doc.localId)}
-                    >
-                      Remove
-                    </button>
+                    <div className="doc-card-actions">
+                      {isReady && doc.documentId && (
+                        <button
+                          type="button"
+                          className="link-button"
+                          onClick={() =>
+                            onSummarizeDocument(doc.documentId!, doc.filename)
+                          }
+                        >
+                          Summarize
+                        </button>
+                      )}
+                      {doc.summary && (
+                        <button
+                          type="button"
+                          className="link-button muted-link"
+                          onClick={() => toggleSummary(doc.localId)}
+                        >
+                          {summaryOpen ? "Hide" : "Summary"}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="link-button muted-link"
+                        onClick={() => onRemoveDocument(doc.localId)}
+                      >
+                        Remove
+                      </button>
+                    </div>
                   )}
                 </div>
+
+                {summaryOpen && doc.summary && (
+                  <div className="doc-summary-box">{doc.summary}</div>
+                )}
 
                 {doc.status === "failed" && (
                   <div className="doc-error-box" role="alert">

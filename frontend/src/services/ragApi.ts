@@ -8,6 +8,7 @@
 
 export type DocumentStatus =
   | "uploading"
+  | "queued"
   | "chunking"
   | "processing"
   | "embedding"
@@ -24,12 +25,22 @@ export interface SourceReference {
   text: string;
 }
 
+export interface FlashcardItem {
+  question: string;
+  answer: string;
+  citationId: number | null;
+  source: string | null;
+  page: number | null;
+}
+
 export interface PersistedDocument {
   documentId: string;
   filename: string;
   sizeBytes: number;
   status: DocumentStatus;
   chunkCount: number | null;
+  summary: string | null;
+  piiRedactedCount: number;
   error: string | null;
 }
 
@@ -48,6 +59,8 @@ export interface DocumentStatusResponse {
   documentId: string;
   status: DocumentStatus;
   chunkCount: number | null;
+  summary: string | null;
+  piiRedactedCount: number;
   error: string | null;
 }
 
@@ -56,11 +69,30 @@ export interface HealthResponse {
   documents: number;
   readyDocuments: number;
   chunks: number;
+  queueSize: number;
+  encryptionAtRest: boolean;
+  piiMasking: boolean;
 }
 
 export interface QueryResponse {
   answer: string;
   sources: SourceReference[];
+}
+
+export interface SummarizeResponse {
+  summary: string;
+  sources: SourceReference[];
+}
+
+export interface FlashcardsResponse {
+  flashcards: FlashcardItem[];
+  sources: SourceReference[];
+}
+
+export interface PersistedChatTurn {
+  role: "user" | "assistant";
+  content: string;
+  sources?: SourceReference[];
 }
 
 export type RagErrorKind =
@@ -106,15 +138,19 @@ export const RAG_API_CONFIG = {
       `/documents/${encodeURIComponent(documentId)}`,
     clearDocuments: "/documents",
     query: "/query",
+    chatHistory: (sessionId: string) =>
+      `/chat/history?session_id=${encodeURIComponent(sessionId)}`,
+    summarize: "/study/summarize",
+    flashcards: "/study/flashcards",
   },
   timeoutsMs: {
     health: 4_000,
     upload: 45_000,
     status: 10_000,
-    query: 45_000,
+    query: 60_000,
   },
   pollIntervalMs: 1_200,
-  maxPollAttempts: 120,
+  maxPollAttempts: 180,
   acceptedExtensions: [".pdf", ".md", ".txt"] as const,
   maxFileSizeBytes: 25 * 1024 * 1024,
 } as const;
@@ -157,6 +193,7 @@ function normalizeStatus(raw: unknown, fallback: DocumentStatus): DocumentStatus
   const value = raw.trim().toLowerCase();
   if (
     value === "uploading" ||
+    value === "queued" ||
     value === "chunking" ||
     value === "processing" ||
     value === "embedding" ||
@@ -168,7 +205,7 @@ function normalizeStatus(raw: unknown, fallback: DocumentStatus): DocumentStatus
   if (value === "indexed" || value === "completed" || value === "done") {
     return "ready";
   }
-  if (value === "queued" || value === "pending" || value === "indexing") {
+  if (value === "pending" || value === "indexing") {
     return "processing";
   }
   if (value === "error") {
@@ -242,12 +279,17 @@ async function fetchJsonWithTimeout<T>(
   }
 }
 
+function userHeaders(userId?: string): Record<string, string> {
+  return userId && userId.trim() ? { "X-User-Id": userId.trim() } : {};
+}
+
 export async function checkHealth(
   baseUrl: string = RAG_API_CONFIG.baseUrl,
+  userId?: string,
 ): Promise<HealthResponse> {
   const raw = await fetchJsonWithTimeout<Record<string, unknown>>(
     buildUrl(RAG_API_CONFIG.endpoints.health, baseUrl),
-    { method: "GET" },
+    { method: "GET", headers: userHeaders(userId) },
     RAG_API_CONFIG.timeoutsMs.health,
     baseUrl,
   );
@@ -257,15 +299,19 @@ export async function checkHealth(
     readyDocuments:
       typeof raw.ready_documents === "number" ? raw.ready_documents : 0,
     chunks: typeof raw.chunks === "number" ? raw.chunks : 0,
+    queueSize: typeof raw.queue_size === "number" ? raw.queue_size : 0,
+    encryptionAtRest: Boolean(raw.encryption_at_rest),
+    piiMasking: Boolean(raw.pii_masking),
   };
 }
 
 export async function fetchDocuments(
   baseUrl: string = RAG_API_CONFIG.baseUrl,
+  userId?: string,
 ): Promise<PersistedDocument[]> {
   const raw = await fetchJsonWithTimeout<Record<string, unknown>>(
     buildUrl(RAG_API_CONFIG.endpoints.listDocuments, baseUrl),
-    { method: "GET" },
+    { method: "GET", headers: userHeaders(userId) },
     RAG_API_CONFIG.timeoutsMs.status,
     baseUrl,
   );
@@ -282,6 +328,11 @@ export async function fetchDocuments(
       status: normalizeStatus(record.status, "ready"),
       chunkCount:
         typeof record.chunk_count === "number" ? record.chunk_count : null,
+      summary: typeof record.summary === "string" ? record.summary : null,
+      piiRedactedCount:
+        typeof record.pii_redacted_count === "number"
+          ? record.pii_redacted_count
+          : 0,
       error: typeof record.error === "string" ? record.error : null,
     };
   });
@@ -290,6 +341,7 @@ export async function fetchDocuments(
 export async function uploadDocument(
   file: File,
   baseUrl: string = RAG_API_CONFIG.baseUrl,
+  userId?: string,
 ): Promise<UploadDocumentResponse> {
   const validationError = validateUploadFile(file);
   if (validationError) {
@@ -301,7 +353,7 @@ export async function uploadDocument(
 
   const raw = await fetchJsonWithTimeout<Record<string, unknown>>(
     buildUrl(RAG_API_CONFIG.endpoints.upload, baseUrl),
-    { method: "POST", body: formData },
+    { method: "POST", body: formData, headers: userHeaders(userId) },
     RAG_API_CONFIG.timeoutsMs.upload,
     baseUrl,
   );
@@ -317,7 +369,7 @@ export async function uploadDocument(
   return {
     documentId,
     filename: typeof raw.filename === "string" ? raw.filename : file.name,
-    status: normalizeStatus(raw.status, "chunking"),
+    status: normalizeStatus(raw.status, "queued"),
     chunkCount: typeof raw.chunk_count === "number" ? raw.chunk_count : null,
     error: typeof raw.error === "string" ? raw.error : null,
     duplicate: Boolean(raw.duplicate),
@@ -330,10 +382,11 @@ export async function uploadDocument(
 export async function fetchDocumentStatus(
   documentId: string,
   baseUrl: string = RAG_API_CONFIG.baseUrl,
+  userId?: string,
 ): Promise<DocumentStatusResponse> {
   const raw = await fetchJsonWithTimeout<Record<string, unknown>>(
     buildUrl(RAG_API_CONFIG.endpoints.status(documentId), baseUrl),
-    { method: "GET" },
+    { method: "GET", headers: userHeaders(userId) },
     RAG_API_CONFIG.timeoutsMs.status,
     baseUrl,
   );
@@ -342,6 +395,9 @@ export async function fetchDocumentStatus(
     documentId: String(raw.document_id ?? raw.id ?? documentId),
     status: normalizeStatus(raw.status, "processing"),
     chunkCount: typeof raw.chunk_count === "number" ? raw.chunk_count : null,
+    summary: typeof raw.summary === "string" ? raw.summary : null,
+    piiRedactedCount:
+      typeof raw.pii_redacted_count === "number" ? raw.pii_redacted_count : 0,
     error: typeof raw.error === "string" ? raw.error : null,
   };
 }
@@ -349,10 +405,11 @@ export async function fetchDocumentStatus(
 export async function deleteDocument(
   documentId: string,
   baseUrl: string = RAG_API_CONFIG.baseUrl,
+  userId?: string,
 ): Promise<void> {
   await fetchJsonWithTimeout<Record<string, unknown>>(
     buildUrl(RAG_API_CONFIG.endpoints.deleteDocument(documentId), baseUrl),
-    { method: "DELETE" },
+    { method: "DELETE", headers: userHeaders(userId) },
     RAG_API_CONFIG.timeoutsMs.status,
     baseUrl,
   );
@@ -360,10 +417,11 @@ export async function deleteDocument(
 
 export async function clearAllDocuments(
   baseUrl: string = RAG_API_CONFIG.baseUrl,
+  userId?: string,
 ): Promise<void> {
   await fetchJsonWithTimeout<Record<string, unknown>>(
     buildUrl(RAG_API_CONFIG.endpoints.clearDocuments, baseUrl),
-    { method: "DELETE" },
+    { method: "DELETE", headers: userHeaders(userId) },
     RAG_API_CONFIG.timeoutsMs.status,
     baseUrl,
   );
@@ -397,6 +455,8 @@ export async function queryRag(
   question: string,
   baseUrl: string = RAG_API_CONFIG.baseUrl,
   documentIds?: string[] | null,
+  sessionId?: string,
+  userId?: string,
 ): Promise<QueryResponse> {
   const validationError = validateQuestion(question);
   if (validationError) {
@@ -407,12 +467,15 @@ export async function queryRag(
   if (documentIds !== undefined && documentIds !== null) {
     payload.document_ids = documentIds;
   }
+  if (sessionId) {
+    payload.session_id = sessionId;
+  }
 
   const raw = await fetchJsonWithTimeout<Record<string, unknown>>(
     buildUrl(RAG_API_CONFIG.endpoints.query, baseUrl),
     {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...userHeaders(userId) },
       body: JSON.stringify(payload),
     },
     RAG_API_CONFIG.timeoutsMs.query,
@@ -435,6 +498,112 @@ export async function queryRag(
 
   return {
     answer,
+    sources: rawSources.map(normalizeSource),
+  };
+}
+
+export async function fetchChatHistory(
+  sessionId: string,
+  baseUrl: string = RAG_API_CONFIG.baseUrl,
+  userId?: string,
+): Promise<PersistedChatTurn[]> {
+  const raw = await fetchJsonWithTimeout<Record<string, unknown>>(
+    buildUrl(RAG_API_CONFIG.endpoints.chatHistory(sessionId), baseUrl),
+    { method: "GET", headers: userHeaders(userId) },
+    RAG_API_CONFIG.timeoutsMs.status,
+    baseUrl,
+  );
+  const list = Array.isArray(raw.messages) ? raw.messages : [];
+  return list.map((item) => {
+    const rec = (item && typeof item === "object" ? item : {}) as Record<
+      string,
+      unknown
+    >;
+    const rawSources = Array.isArray(rec.sources) ? rec.sources : undefined;
+    return {
+      role: rec.role === "user" ? "user" : "assistant",
+      content: String(rec.content ?? ""),
+      sources: rawSources ? rawSources.map(normalizeSource) : undefined,
+    };
+  });
+}
+
+export async function clearChatHistory(
+  sessionId: string,
+  baseUrl: string = RAG_API_CONFIG.baseUrl,
+  userId?: string,
+): Promise<void> {
+  await fetchJsonWithTimeout<Record<string, unknown>>(
+    buildUrl(RAG_API_CONFIG.endpoints.chatHistory(sessionId), baseUrl),
+    { method: "DELETE", headers: userHeaders(userId) },
+    RAG_API_CONFIG.timeoutsMs.status,
+    baseUrl,
+  );
+}
+
+export async function summarizeDocuments(
+  documentIds?: string[] | null,
+  baseUrl: string = RAG_API_CONFIG.baseUrl,
+  userId?: string,
+): Promise<SummarizeResponse> {
+  const payload: Record<string, unknown> = {};
+  if (documentIds !== undefined && documentIds !== null) {
+    payload.document_ids = documentIds;
+  }
+  const raw = await fetchJsonWithTimeout<Record<string, unknown>>(
+    buildUrl(RAG_API_CONFIG.endpoints.summarize, baseUrl),
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...userHeaders(userId) },
+      body: JSON.stringify(payload),
+    },
+    RAG_API_CONFIG.timeoutsMs.query,
+    baseUrl,
+  );
+  const rawSources = Array.isArray(raw.sources) ? raw.sources : [];
+  return {
+    summary: String(raw.summary ?? ""),
+    sources: rawSources.map(normalizeSource),
+  };
+}
+
+export async function generateFlashcards(
+  documentIds?: string[] | null,
+  count: number = 5,
+  baseUrl: string = RAG_API_CONFIG.baseUrl,
+  userId?: string,
+): Promise<FlashcardsResponse> {
+  const payload: Record<string, unknown> = { count };
+  if (documentIds !== undefined && documentIds !== null) {
+    payload.document_ids = documentIds;
+  }
+  const raw = await fetchJsonWithTimeout<Record<string, unknown>>(
+    buildUrl(RAG_API_CONFIG.endpoints.flashcards, baseUrl),
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...userHeaders(userId) },
+      body: JSON.stringify(payload),
+    },
+    RAG_API_CONFIG.timeoutsMs.query,
+    baseUrl,
+  );
+  const rawCards = Array.isArray(raw.flashcards) ? raw.flashcards : [];
+  const rawSources = Array.isArray(raw.sources) ? raw.sources : [];
+  return {
+    flashcards: rawCards.map((c) => {
+      const rec = (c && typeof c === "object" ? c : {}) as Record<
+        string,
+        unknown
+      >;
+      return {
+        question: String(rec.question ?? ""),
+        answer: String(rec.answer ?? ""),
+        citationId:
+          typeof rec.citation_id === "number" ? rec.citation_id : null,
+        source: typeof rec.source === "string" ? rec.source : null,
+        page: typeof rec.page === "number" ? rec.page : null,
+      };
+    }),
     sources: rawSources.map(normalizeSource),
   };
 }
